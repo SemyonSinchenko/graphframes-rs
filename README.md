@@ -142,7 +142,7 @@ TBD
 
 ### Subgraphs
 
-- **Maximal Independent Set**: _Ghaffari, Mohsen. "An improved distributed algorithm for maximal independent set." Proceedings of the twenty-seventh annual ACM-SIAM symposium on Discrete algorithms. Society for Industrial and Applied Mathematics, 2016._
+- **Maximal Independent Set**: _Luby, Michael. "A simple parallel algorithm for the maximal independent set problem." SIAM Journal on Computing 15.4 (1986): 1036-1053._ (random-priority variant)
 
 ### Embeddings
 

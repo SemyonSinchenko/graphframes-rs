@@ -1,22 +1,39 @@
 //! Maximal Independent Set
 //!
-//! Implementation inspired by the Spark GraphFrames Scala code distributed
+//! Implementation inspired by the Apache Spark Graph Scala code distributed
 //! under Apache License 2.0, ported to this project's out-of-core style.
 //!
-//! Algorithm: "An Improved Distributed Algorithm for Maximal Independent Set",
-//! Mohsen Ghaffari
+//! Algorithm: the random-priority variant of Luby, "A simple parallel
+//! algorithm for the maximal independent set problem", SIAM Journal on
+//! Computing, 1986.
 //!
-//! https://arxiv.org/abs/1506.05093
+//! In every round each remaining vertex gets a fresh pseudo-random priority
+//! and joins the set if its priority is lower than the priorities of all its
+//! remaining neighbours (or it has no remaining neighbour). The new members and
+//! their neighbours are then removed, together with all edges touching them.
+//! Once no edge is left, the remaining vertices are pairwise non-adjacent and
+//! all join the set. The remaining vertex with the lowest priority joins in
+//! every round, so the algorithm always terminates; the expected number of
+//! rounds is `O(log n)`.
+//!
+//! Priorities are not drawn with `random()`: they are a seeded bijective
+//! 64-bit hash of the vertex id (see [`crate::expressions`]'s `mix64`). So
+//! within a round two vertices never share a priority, the result is
+//! deterministic for a given seed, and a re-evaluated plan always sees the
+//! same priorities. Correctness does not depend on the quality of the hash,
+//! only the number of rounds does.
 
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::error::Result;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::functions_aggregate;
-use datafusion::functions_aggregate::expr_fn::bool_or;
+use datafusion::functions_aggregate::expr_fn::min;
 use datafusion::prelude::*;
 use datafusion::{object_store::path::Path, prelude::SessionContext};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use uuid::Uuid;
 
+use crate::expressions::mix64_expr;
 use crate::memory::ParquetCheckpointer;
 use crate::utils::symmetrize;
 use crate::{EDGE_DST, EDGE_SRC, VERTEX_ID};
@@ -26,55 +43,25 @@ use crate::{
     utils::{GraphFramesConfig, scoped_ctx},
 };
 
-/// Internal vertex-id column carried by the per-vertex MIS state frames.
+/// Internal vertex-id column carried by the per-vertex MIS frames.
 ///
-/// Deliberately distinct from [`VERTEX_ID`] so that joining two such frames
-/// does not collide on a shared `id` column name.
+/// Deliberately distinct from [`VERTEX_ID`], [`EDGE_SRC`] and [`EDGE_DST`]
+/// so joins against the edges never collide on a column name.
 const MIS_V: &str = "__mis_v";
-/// Current selection probability `p` of an active vertex.
-const MIS_PROB: &str = "__mis_prob";
-/// Effective degree `d(v) = sum of p over v's neighbours`.
-const MIS_DEG: &str = "__mis_deg";
-/// Per-vertex "nominated this round" flag (drawn against the current `p`).
-const MIS_NOM: &str = "__mis_nom";
-/// Per-vertex "at least one neighbour nominated" flag.
-const MIS_HAS_NBR_NOM: &str = "__mis_has_nbr_nom";
-
-// Throw-away renamed keys used only to disambiguate the two sides of a join.
-const MIS_NEW_V: &str = "__mis_new_v";
-const MIS_NEW_FLAG: &str = "__mis_new_flag";
-const MIS_REM_V: &str = "__mis_rem_v";
-
-/// Final boolean flag column carried by the per-vertex MIS state frame:
-/// `true` once a vertex has been added to the independent set.
-pub const MIS_FLAG: &str = "mis";
-
-/// Folds a set of newly-selected vertex ids (`members`, schema `[MIS_V]`)
-/// into the per-vertex MIS state, setting [`MIS_FLAG`] to `true` for every
-/// id present in `members`.
-///
-/// `members`' id is renamed to [`MIS_NEW_V`] before a left join so the result
-/// schema carries no duplicate `__mis_v` field, and the joined flag is
-/// coalesced to `false` so a non-matching left row cannot turn `flag.or(...)`
-/// into SQL `NULL`.
-fn or_into_mis(current_mis: DataFrame, members: DataFrame) -> Result<DataFrame> {
-    let members = members
-        .with_column_renamed(MIS_V, MIS_NEW_V)?
-        .with_column(MIS_NEW_FLAG, lit(true))?;
-    current_mis
-        .join(members, JoinType::Left, &[MIS_V], &[MIS_NEW_V], None)?
-        .with_column(
-            MIS_FLAG,
-            col(MIS_FLAG).or(coalesce(vec![col(MIS_NEW_FLAG), lit(false)])),
-        )?
-        .select(vec![col(MIS_V), col(MIS_FLAG)])
-}
+/// Priority of a remaining vertex in the current round.
+const MIS_KEY: &str = "__mis_key";
+/// Lowest priority among the remaining neighbours of a vertex.
+const MIS_NBR_KEY: &str = "__mis_nbr_key";
+/// Throw-away renamed key used only to disambiguate the two sides of a join.
+const MIS_RIGHT_V: &str = "__mis_right_v";
 
 #[derive(Debug, Clone)]
 pub struct MISBuilder<'a> {
     graph: &'a GraphFrame,
     /// Storage options
     checkpoint_config: CheckpointConfig,
+    /// Seed of the per-round priorities.
+    random_seed: u64,
 }
 
 impl<'a> MISBuilder<'a> {
@@ -82,6 +69,7 @@ impl<'a> MISBuilder<'a> {
         MISBuilder {
             graph,
             checkpoint_config: CheckpointConfig::default_local_fs(),
+            random_seed: 42,
         }
     }
 
@@ -97,16 +85,24 @@ impl<'a> MISBuilder<'a> {
         self
     }
 
+    /// Set the seed of the pseudo-random priorities (default: 42). The same
+    /// graph with the same seed always gives the same set; another seed
+    /// usually gives another set.
+    pub fn set_seed(mut self, v: u64) -> Self {
+        self.random_seed = v;
+        self
+    }
+
     /// Run the MIS.
-    ///
-    /// Each run is non-deterministic: nomination uses DataFusion's `random()`
-    /// and there is currently no way to fix its seed.
-    /// Tracking issue: https://github.com/apache/datafusion/issues/17686
     ///
     /// The result is written out-of-core as parquet into `output` (a directory
     /// URI such as `file:///path/to/dir/`) as a single [`VERTEX_ID`] column
     /// listing the vertices in the computed maximal independent set. Returns
-    /// the number of iterations performed.
+    /// the number of rounds performed.
+    ///
+    /// Self-loops, parallel edges and edge directions do not change the
+    /// result. A vertex without edges is always in the set. Edges whose
+    /// endpoints are not in the vertices are ignored.
     pub async fn run(self, ctx: &SessionContext, output: &str) -> Result<usize> {
         let gf_config = ctx
             .state()
@@ -126,52 +122,34 @@ impl<'a> MISBuilder<'a> {
         let ckpt_base = self.checkpoint_config.dir.clone().join(run_id.clone());
         let store_url = self.checkpoint_config.store_url.clone();
 
-        // a) edges checkpointer b) vertices left checkpointer c) current MIS checkpointer
+        // a) remaining edges b) remaining vertices c) members elected per round
         let mut edges_ckptr =
             ParquetCheckpointer::new(store_url.clone(), ckpt_base.clone().join("edges"));
         let mut vertex_ckptr =
             ParquetCheckpointer::new(store_url.clone(), ckpt_base.clone().join("vertices"));
-        let mut mis_checkpointer =
-            ParquetCheckpointer::new(store_url.clone(), ckpt_base.clone().join("mis"));
+        let mut members_ckptr =
+            ParquetCheckpointer::new(store_url.clone(), ckpt_base.clone().join("members"));
 
-        // current_mis: every vertex with a boolean `mis` flag (false initially).
-        let mut current_mis = mis_checkpointer
+        // Remaining vertices: initially all of them.
+        let mut remaining = vertex_ckptr
             .push(
                 ctx,
                 "0",
-                self.graph.vertices.clone().select(vec![
-                    col(VERTEX_ID).alias(MIS_V),
-                    lit(false).alias(MIS_FLAG),
-                ])?,
-            )
-            .await?;
-
-        // vertices_left: vertices still "active", each carrying its current
-        // selection probability p (Ghaffari starts every vertex at 1/2).
-        let mut vertices_left = vertex_ckptr
-            .push(
-                ctx,
-                "0",
-                self.graph.vertices.clone().select(vec![
-                    col(VERTEX_ID).alias(MIS_V),
-                    lit(0.5f64).alias(MIS_PROB),
-                ])?,
+                self.graph
+                    .vertices
+                    .clone()
+                    .select(vec![col(VERTEX_ID).alias(MIS_V)])?,
             )
             .await?;
 
         // Symmetrize + dedup edges so the graph is treated as undirected and
-        // simple. Dedup is required here: a duplicated edge would inflate the
-        // effective-degree computation.
-        //
-        // Project to just (src, dst) first: the algorithm never reads edge
-        // attributes, and `symmetrize`'s reversed half is a 2-column projection
-        // so feeding it anything but [src, dst] is both wasted checkpoint bytes
-        // and a hard union-schema error ("UNION queries have different number of
-        // columns"). The only edge columns worth carrying are the endpoints.
+        // simple. Only the endpoints are needed (and `symmetrize`'s reversed
+        // half is a 2-column projection, so extra columns would break the
+        // union).
         let mut edges = edges_ckptr
             .push(
                 ctx,
-                "initial",
+                "0",
                 symmetrize(
                     &self
                         .graph
@@ -184,225 +162,165 @@ impl<'a> MISBuilder<'a> {
             )
             .await?;
 
-        let mut iteration = 0usize;
-        let mut converged = false;
+        let mut cnt_v_left = remaining.clone().count().await?;
+        let mut cnt_e_left = edges.clone().count().await?;
+        log::info!("MIS starts with {cnt_v_left} vertices and {cnt_e_left} directed edges");
 
-        while !converged {
-            // ---- effective degree: d(v) = sum of p_t over v's neighbours ----
-            //
-            // see arXiv preprint for details.
-            let effective_degrees = edges_ckptr
+        let mut rng = StdRng::seed_from_u64(self.random_seed);
+        // Lazy, checkpoint-backed frames of the members elected in each round.
+        let mut members_per_round: Vec<DataFrame> = Vec::new();
+        let mut round = 0usize;
+
+        // Invariant at the top of the loop: every edge in `edges` has both
+        // endpoints in `remaining` (except, in the first round, edges whose
+        // endpoints are not vertices at all, which never send nor elect).
+        while cnt_e_left > 0 {
+            round += 1;
+            let round_seed = rng.random::<i64>();
+
+            // ---- priorities of the remaining vertices ----
+            let keyed = remaining.clone().select(vec![
+                col(MIS_V),
+                mix64_expr(col(MIS_V), round_seed).alias(MIS_KEY),
+            ])?;
+
+            // ---- lowest priority among the remaining neighbours ----
+            // A removed vertex is not in `keyed`, so it sends nothing.
+            let nbr_min = edges
+                .clone()
+                .join(keyed.clone(), JoinType::Inner, &[EDGE_SRC], &[MIS_V], None)?
+                .aggregate(
+                    vec![col(EDGE_DST)],
+                    vec![min(col(MIS_KEY)).alias(MIS_NBR_KEY)],
+                )?;
+
+            // ---- local minima join the set ----
+            // A vertex receiving nothing has no remaining neighbour. Priorities
+            // are distinct within a round, so two neighbours never both win.
+            let members = members_ckptr
                 .push(
                     ctx,
-                    &format!("deg_{}", iteration),
-                    edges
+                    &round.to_string(),
+                    keyed
+                        .join(nbr_min, JoinType::Left, &[MIS_V], &[EDGE_DST], None)?
+                        .filter(
+                            col(MIS_NBR_KEY)
+                                .is_null()
+                                .or(col(MIS_KEY).lt(col(MIS_NBR_KEY))),
+                        )?
+                        .select(vec![col(MIS_V)])?,
+                )
+                .await?;
+            members_per_round.push(members.clone());
+
+            // ---- remove the members and their neighbours ----
+            // The symmetrized edges make one direction sufficient. Duplicates
+            // in `neighbors` are harmless for the anti join.
+            let members_r = members.with_column_renamed(MIS_V, MIS_RIGHT_V)?;
+            let neighbors = edges
+                .clone()
+                .join(
+                    members_r.clone(),
+                    JoinType::Inner,
+                    &[EDGE_SRC],
+                    &[MIS_RIGHT_V],
+                    None,
+                )?
+                .select(vec![col(EDGE_DST).alias(MIS_RIGHT_V)])?;
+            remaining = vertex_ckptr
+                .push(
+                    ctx,
+                    &round.to_string(),
+                    remaining
                         .clone()
                         .join(
-                            vertices_left.clone(),
-                            JoinType::Inner,
-                            &[EDGE_DST],
+                            members_r,
+                            JoinType::LeftAnti,
                             &[MIS_V],
+                            &[MIS_RIGHT_V],
                             None,
                         )?
-                        .aggregate(
-                            vec![col(EDGE_SRC)],
-                            vec![functions_aggregate::sum::sum(col(MIS_PROB)).alias(MIS_DEG)],
+                        .join(
+                            neighbors,
+                            JoinType::LeftAnti,
+                            &[MIS_V],
+                            &[MIS_RIGHT_V],
+                            None,
                         )?,
                 )
                 .await?;
 
-            // ---- nominate (using p_t) and update p -> p_{t+1} ----
-            // Per the paper, nomination must use the current p_t; only afterwards
-            // is p advanced to p_{t+1}, which is what the next round reads.
-            //
-            // see arXiv preprint for details
-            let probs = vertex_ckptr
-                .push(
-                    ctx,
-                    &format!("probs_{}", iteration),
-                    vertices_left
-                        .clone()
-                        .join(
-                            effective_degrees.clone(),
-                            JoinType::Inner,
-                            &[MIS_V],
-                            &[EDGE_SRC],
-                            None,
-                        )?
-                        .with_column(MIS_NOM, random().lt_eq(col(MIS_PROB)))?
-                        .with_column(
-                            MIS_PROB,
-                            when(col(MIS_DEG).gt_eq(lit(2.0)), col(MIS_PROB).div(lit(2.0)))
-                                .when(
-                                    lit(2.0).mul(col(MIS_PROB)).lt_eq(lit(0.5)),
-                                    lit(2.0).mul(col(MIS_PROB)),
-                                )
-                                .otherwise(lit(0.5))?,
-                        )?
-                        .select(vec![col(MIS_V), col(MIS_PROB), col(MIS_NOM)])?,
-                )
-                .await?;
-
-            // ---- isolated vertices: active vertices with no edges (degree 0) ----
-            // Such a vertex never appears as an edge source, so it is absent from
-            // `effective_degrees`;
-            let isolated = vertices_left
-                .clone()
-                .join(
-                    effective_degrees,
-                    JoinType::LeftAnti,
-                    &[MIS_V],
-                    &[EDGE_SRC],
-                    None,
-                )?
-                .select(vec![col(MIS_V)])?;
-
-            // ---- for each vertex, does any neighbour nominate itself? ----
-            let has_nom_nbr = edges
-                .clone()
-                .join(probs.clone(), JoinType::Inner, &[EDGE_DST], &[MIS_V], None)?
-                .aggregate(
-                    vec![col(EDGE_SRC)],
-                    vec![bool_or(col(MIS_NOM)).alias(MIS_HAS_NBR_NOM)],
-                )?;
-
-            // ---- a nominated vertex with no nominated neighbour joins the MIS ----
-            let joined_mis = probs
-                .clone()
-                .join(has_nom_nbr, JoinType::Inner, &[MIS_V], &[EDGE_SRC], None)?
-                .filter(not(col(MIS_HAS_NBR_NOM)).and(col(MIS_NOM)))?
-                .select(vec![col(MIS_V)])?;
-
-            // ---- neighbours of freshly-joined MIS vertices (to be removed) ----
-            // The symmetrized edge set makes a single direction sufficient: every
-            // neighbour u of a joined vertex v is the source of edge (u, v).
-            let neighbors_of_mis = edges
-                .clone()
-                .join(
-                    joined_mis.clone(),
-                    JoinType::Inner,
-                    &[EDGE_DST],
-                    &[MIS_V],
-                    None,
-                )?
-                .select(vec![col(EDGE_SRC).alias(MIS_V)])?;
-
-            // ---- vertices to drop from the active graph: joined MIS + their neighbours ----
-            let removed = neighbors_of_mis
-                .clone()
-                .union(joined_mis.clone())?
-                .distinct()?;
-
-            // ---- update the MIS flag: isolated vertices + freshly joined vertices ----
-            let new_mis_members = isolated.clone().union(joined_mis.clone())?.distinct()?;
-
-            current_mis = mis_checkpointer
-                .push(
-                    ctx,
-                    &format!("mis_{}", iteration),
-                    or_into_mis(current_mis.clone(), new_mis_members)?,
-                )
-                .await?;
-
-            // ---- new active vertex set: probs minus removed ----
-            let removed_r = removed.clone().with_column_renamed(MIS_V, MIS_REM_V)?;
-            vertices_left = vertex_ckptr
-                .push(
-                    ctx,
-                    &format!("vertices-{}", iteration),
-                    probs
-                        .clone()
-                        .join(
-                            removed_r.clone(),
-                            JoinType::LeftAnti,
-                            &[MIS_V],
-                            &[MIS_REM_V],
-                            None,
-                        )?
-                        .select(vec![col(MIS_V), col(MIS_PROB)])?,
-                )
-                .await?;
-
-            // ---- contract edges: drop any edge touching a removed vertex ----
+            // ---- contract edges: keep only edges among remaining vertices ----
+            let remaining_r = remaining.clone().with_column_renamed(MIS_V, MIS_RIGHT_V)?;
             edges = edges_ckptr
                 .push(
                     ctx,
-                    &format!("contracted_{}", iteration),
+                    &round.to_string(),
                     edges
                         .clone()
                         .join(
-                            removed_r.clone(),
-                            JoinType::LeftAnti,
+                            remaining_r.clone(),
+                            JoinType::LeftSemi,
                             &[EDGE_SRC],
-                            &[MIS_REM_V],
+                            &[MIS_RIGHT_V],
                             None,
                         )?
                         .join(
-                            removed_r,
-                            JoinType::LeftAnti,
+                            remaining_r,
+                            JoinType::LeftSemi,
                             &[EDGE_DST],
-                            &[MIS_REM_V],
+                            &[MIS_RIGHT_V],
                             None,
                         )?,
                 )
                 .await?;
 
-            // Count BEFORE evicting: when an iteration empties a frame, the
-            // checkpointer returns the in-memory plan (no parquet files were
-            // written) and that plan still references the about-to-be-deleted
-            // checkpoints. Materialising the counts first keeps those reads valid.
-            let cnt_v_left = vertices_left.clone().count().await?;
-            let cnt_e_left = edges.clone().count().await?;
+            cnt_v_left = remaining.clone().count().await?;
+            cnt_e_left = edges.clone().count().await?;
             log::info!(
-                "iteration {iteration} done, {cnt_v_left} vertices, {cnt_e_left} edges left in the graph"
+                "round {round} done, {cnt_v_left} vertices, {cnt_e_left} directed edges left in the graph"
             );
 
-            if cnt_e_left == 0 {
-                // No edges remain among the active vertices, so the survivors are
-                // pairwise non-adjacent: the whole remaining set is independent
-                // and can join the MIS at once. Sweeping them here (rather than
-                // looping once more) also avoids re-entering the loop with an
-                // empty edge set whose in-memory frame references already-
-                // evicted checkpoints.
-                if cnt_v_left > 0 {
-                    let remaining = vertices_left.clone().select(vec![col(MIS_V)])?;
-                    current_mis = mis_checkpointer
-                        .push(
-                            ctx,
-                            &format!("mis_sweep_{}", iteration),
-                            or_into_mis(current_mis.clone(), remaining)?,
-                        )
-                        .await?;
-                }
-                converged = true;
+            // When a frame comes back empty, the checkpointer returns its
+            // in-memory plan, which still references the previous checkpoints.
+            // Such frames are never read after the loop (an empty `remaining`
+            // is skipped below, `edges` is not used), but only evict while
+            // the loop continues to keep every reachable plan valid.
+            if cnt_e_left > 0 {
+                vertex_ckptr.evict_all_but_latest_n(ctx, 1).await?;
+                edges_ckptr.evict_all_but_latest_n(ctx, 1).await?;
             }
-
-            vertex_ckptr.evict_all_but_latest_n(ctx, 1).await?;
-            edges_ckptr.evict_all_but_latest_n(ctx, 1).await?;
-            mis_checkpointer.evict_all_but_latest_n(ctx, 1).await?;
-
-            iteration += 1;
         }
 
-        log::info!("MIS converged after {iteration} iterations.");
+        log::info!("MIS converged after {round} rounds.");
 
-        current_mis
-            .filter(col(MIS_FLAG))?
-            .select(vec![col(MIS_V).alias(VERTEX_ID)])?
-            .write_parquet(output, DataFrameWriteOptions::new(), None)
-            .await?;
+        // No edge is left among the remaining vertices: they are pairwise
+        // non-adjacent and all join the set.
+        if cnt_v_left > 0 {
+            members_per_round.push(remaining);
+        }
+
+        if let Some(result) = members_per_round
+            .into_iter()
+            .reduce(|acc, df| acc.union(df).expect("MIS member frames share one schema"))
+        {
+            result
+                .select(vec![col(MIS_V).alias(VERTEX_ID)])?
+                .write_parquet(output, DataFrameWriteOptions::new(), None)
+                .await?;
+        }
 
         vertex_ckptr.purge(ctx).await?;
         edges_ckptr.purge(ctx).await?;
-        mis_checkpointer.purge(ctx).await?;
+        members_ckptr.purge(ctx).await?;
 
-        Ok(iteration)
+        Ok(round)
     }
 }
 
 impl GraphFrame {
     /// Constructs an [`MISBuilder`] that computes a (randomized) maximal
-    /// independent set using Ghaffari's algorithm.
+    /// independent set using Luby's random-priority algorithm.
     ///
     /// The result is written out-of-core to a user-supplied directory as
     /// parquet (a single `id` column with the selected vertices).
@@ -418,7 +336,7 @@ impl GraphFrame {
     /// let graph = GraphFrame::try_new(vertices, edges)?;
     /// let ctx = SessionContext::new();
     /// // `output` must be a directory URI, e.g. "file:///tmp/mis_out/".
-    /// graph.maximal_independent_set().run(&ctx, "file:///tmp/mis_out/").await?;
+    /// graph.maximal_independent_set().set_seed(7).run(&ctx, "file:///tmp/mis_out/").await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -432,6 +350,8 @@ mod tests {
     use super::*;
     use crate::EDGE_DST;
     use datafusion::arrow::array::Int64Array;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
     use std::collections::HashSet;
     use std::fs;
     use std::path::PathBuf;
@@ -557,11 +477,13 @@ mod tests {
         Ok(out)
     }
 
-    /// Independence: no edge of `graph` has both endpoints in the set.
-    /// (The graph is treated as undirected, so direction does not matter.)
+    /// Independence: no edge of `graph` (other than a self-loop) has both
+    /// endpoints in the set. (The graph is treated as undirected, so
+    /// direction does not matter.)
     async fn is_independent(graph: &GraphFrame, mis: &HashSet<i64>) -> Result<bool> {
         for (s, d) in collect_edges(graph).await? {
-            if mis.contains(&s) && mis.contains(&d) {
+            // Self-loops are ignored by the algorithm.
+            if s != d && mis.contains(&s) && mis.contains(&d) {
                 return Ok(false);
             }
         }
@@ -730,8 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cycle_graph_invariants() -> Result<()> {
-        // A 6-cycle: no leaves, so every vertex has degree 2. Exercises the
-        // probability-update path where d(v) < 2 keeps p pinned at 1/2.
+        // A 6-cycle: no leaves, so every vertex has degree 2.
         let vertices = dataframe!(VERTEX_ID => vec![1i64, 2, 3, 4, 5, 6])?;
         let edges = dataframe!(
             EDGE_SRC => vec![1i64, 2, 3, 4, 5, 6],
@@ -779,6 +700,95 @@ mod tests {
             iters > 0,
             "a linked graph should take at least one iteration"
         );
+        Ok(())
+    }
+
+    /// Runs MIS with a given seed and returns the selected ids.
+    async fn run_with_seed(graph: &GraphFrame, label: &str, seed: u64) -> Result<HashSet<i64>> {
+        let (ctx, checkpoint_dir, output_uri, _guard) = setup(label)?;
+        graph
+            .maximal_independent_set()
+            .set_seed(seed)
+            .set_checkpoint_dir(checkpoint_dir)
+            .run(&ctx, &output_uri)
+            .await?;
+        let df = ctx
+            .read_parquet(&output_uri, ParquetReadOptions::default())
+            .await?;
+        let mut ids = HashSet::new();
+        for batch in &df.collect().await? {
+            let arr = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column is Int64");
+            ids.extend(arr.values().iter().copied());
+        }
+        Ok(ids)
+    }
+
+    /// A pseudo-random graph with `n` vertices, `m` edges, some self-loops,
+    /// duplicates and isolated vertices.
+    fn random_graph(n: i64, m: usize, seed: u64) -> Result<GraphFrame> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let ids: Vec<i64> = (0..n).collect();
+        let mut es = Vec::with_capacity(m);
+        let mut ed = Vec::with_capacity(m);
+        // Leave the last 10% of the vertices without edges.
+        let hi = n - n / 10;
+        for _ in 0..m {
+            es.push(rng.random_range(0..hi));
+            ed.push(rng.random_range(0..hi));
+        }
+        let vertices = dataframe!(VERTEX_ID => ids)?;
+        let edges = dataframe!(EDGE_SRC => es, EDGE_DST => ed)?;
+        GraphFrame::try_new(vertices, edges)
+    }
+
+    #[tokio::test]
+    async fn test_same_seed_is_deterministic() -> Result<()> {
+        let graph = random_graph(300, 1200, 1)?;
+        let a = run_with_seed(&graph, "det_a", 5).await?;
+        let b = run_with_seed(&graph, "det_b", 5).await?;
+        assert_eq!(a, b, "the same seed must give the same set");
+        assert!(is_independent(&graph, &a).await?);
+        assert!(is_maximal(&graph, &a).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_random_graphs_many_seeds() -> Result<()> {
+        let graph = random_graph(500, 2000, 2)?;
+        let mut distinct = HashSet::new();
+        for seed in 0..5u64 {
+            let mis = run_with_seed(&graph, &format!("seeds_{seed}"), seed).await?;
+            assert!(is_independent(&graph, &mis).await?, "seed {seed}");
+            assert!(is_maximal(&graph, &mis).await?, "seed {seed}");
+            let mut sorted: Vec<i64> = mis.into_iter().collect();
+            sorted.sort_unstable();
+            distinct.insert(sorted);
+        }
+        assert!(
+            distinct.len() > 1,
+            "different seeds should give different sets"
+        );
+        Ok(())
+    }
+
+    /// Edges whose endpoints are not vertices are ignored.
+    #[tokio::test]
+    async fn test_dangling_edges_are_ignored() -> Result<()> {
+        let vertices = dataframe!(VERTEX_ID => vec![1i64, 2, 3])?;
+        let edges = dataframe!(
+            EDGE_SRC => vec![1i64, 2, 3, 9],
+            EDGE_DST => vec![2i64, 100, 101, 3],
+        )?;
+        let graph = GraphFrame::try_new(vertices, edges)?;
+        let mis = run_and_collect(&graph, "dangling").await?;
+        // Only 1-2 is a real edge, so 3 always joins plus one of {1, 2}.
+        assert!(mis.contains(&3));
+        assert_eq!(mis.len(), 2);
+        assert!(mis.iter().all(|v| [1, 2, 3].contains(v)));
         Ok(())
     }
 
