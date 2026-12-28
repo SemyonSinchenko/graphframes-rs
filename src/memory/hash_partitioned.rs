@@ -108,7 +108,8 @@ pub(crate) async fn write_batches(
         );
         let mut stream = plan.execute(i, Arc::clone(&task_ctx))?;
         join_set.spawn(async move {
-            let mut writer = AsyncArrowWriter::try_new(buf_writer, plan.schema(), None)?;
+            let props = super::encoding::checkpoint_writer_properties(&plan.schema());
+            let mut writer = AsyncArrowWriter::try_new(buf_writer, plan.schema(), Some(props))?;
             while let Some(next_batch) = stream.next().await {
                 let batch = next_batch?;
                 writer.write(&batch).await?;
@@ -224,7 +225,14 @@ impl DataSource for HashPartitionedSource {
         filters: Vec<Arc<dyn PhysicalExpr>>,
         config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn DataSource>>> {
-        self.inner.try_pushdown_filters(filters, config)
+        // Re-wrap the rewritten source: returning the bare inner source would silently
+        // drop the declared hash partitioning whenever a filter is pushed into the scan
+        // (and with it the shuffle-free / sort-free joins on the checkpoint).
+        let mut res = self.inner.try_pushdown_filters(filters, config)?;
+        res.updated_node = res
+            .updated_node
+            .map(|s| Self::wrap(s, self.partitioning.clone()));
+        Ok(res)
     }
 
     fn with_new_state(&self, state: Arc<dyn Any + Send + Sync>) -> Option<Arc<dyn DataSource>> {

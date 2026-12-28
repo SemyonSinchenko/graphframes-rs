@@ -104,6 +104,10 @@ Input format is parquet by default; `--format csv` and `--format json` are suppo
 
 The work directory holds two kinds of data: the algorithms' parquet checkpoints (written and re-read between iterations) and DataFusion's spill files. Both are high-throughput and latency-sensitive, and on large graphs the algorithms can stream large amounts of data through them. On my experiments during processing billion-scale graphs with limited memory (~5-6GB limit) the process read from disk more than 200GBs. Point this at the fastest local storage available, preferably a dedicated NVMe or SSD. Network filesystems and spinning disks will make spill and checkpoint latency dominate runtime. The directory is created if missing; relative paths resolve against the current directory. `--max-temp-file` (env `GRAPHFRAMES_MAX_TEMP_FILE`, default `200G`) bounds the total size of the spill subdirectory. For graphs of the size of few billions edges and vertices the default may be not enough.
 
+**f) Fused Pregel message step** — env `GRAPHFRAMES_EDGE_AGGREGATE` (`true`/`false`, default `true`; library: `graphframes.edge_aggregate` in `GraphFramesConfig`).
+
+When a Pregel step sends a single source-to-destination message computed from the source state only (PageRank, CDLP, k-core and HyperANF all do), it runs as one fused operator, `EdgeAggregateExec`: a streaming merge join of the sorted state and edge checkpoints by `src`, followed by a group-by on `dst`. This replaces the join, the shuffle of every message and the hash aggregation, and removes the checkpoint of the aggregated messages. Its output is already partitioned and sorted like the vertex state, so the update join needs neither a shuffle nor a sort. It takes part in the memory pool and spills its partial aggregates to sorted runs under memory pressure. Set the variable to `false` to fall back to the generic join + aggregate plan.
+
 ### Library
 
 TBD
