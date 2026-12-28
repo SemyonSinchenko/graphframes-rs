@@ -531,7 +531,16 @@ fn build_context(
     // planned consistently; otherwise a hash-join build side over sliced aggregate
     // output can reserve the whole memory pool (buffer-capacity accounting on
     // batch_size-sliced group-by arrays) and exhaust a 4G pool on small graphs.
-    let gf_config = GraphFramesConfig::default();
+    let mut gf_config = GraphFramesConfig::default();
+    // `GRAPHFRAMES_EDGE_AGGREGATE=false` disables the fused Pregel message operator
+    // (EdgeAggregateExec) and falls back to join + repartitioned aggregate.
+    if let Ok(v) = std::env::var("GRAPHFRAMES_EDGE_AGGREGATE") {
+        gf_config.edge_aggregate = v.parse().map_err(|_| {
+            DataFusionError::Configuration(format!(
+                "GRAPHFRAMES_EDGE_AGGREGATE must be true or false, got '{v}'"
+            ))
+        })?;
+    }
     let config = SessionConfig::from_env()?
         .with_target_partitions(num_workers)
         .set_bool(

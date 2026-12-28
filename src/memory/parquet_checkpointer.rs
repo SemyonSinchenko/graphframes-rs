@@ -86,8 +86,9 @@ impl ParquetCheckpointer {
         let dir = self.base.clone().join(postfix);
         let uri = format!("{}{}/", self.store_url.as_str(), dir);
 
+        let options = super::encoding::checkpoint_table_options(ctx, df.schema().as_arrow());
         df.clone()
-            .write_parquet(&uri, DataFrameWriteOptions::new(), None)
+            .write_parquet(&uri, DataFrameWriteOptions::new(), Some(options))
             .await?;
 
         // Empty dataframe is a valid case; only register/read back if files exist.
@@ -443,6 +444,9 @@ mod tests {
             .push_pre_sorted(&ctx, "right", right_df, "fk")
             .await?;
 
+        // the filter is pushed into the parquet scan: the declared partitioning must
+        // survive that (Pregel filters the state by its participation column)
+        let left = left.filter(col("lv").gt(lit(30i64)))?;
         let joined = left.join(right, JoinType::Inner, &["id"], &["fk"], None)?;
         let plan = joined.create_physical_plan().await?;
         let rendered = displayable(plan.as_ref()).indent(true).to_string();
@@ -462,6 +466,79 @@ mod tests {
         );
 
         let _ = TempGuard(dir); // cleanup
+        Ok(())
+    }
+
+    /// Encodings of `column` in every parquet file under `dir` (one entry per column chunk).
+    fn column_encodings(
+        dir: &std::path::Path,
+        column: &str,
+    ) -> Vec<(Vec<datafusion::parquet::basic::Encoding>, bool)> {
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).expect("checkpoint dir") {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "parquet") {
+                continue;
+            }
+            let reader = SerializedFileReader::new(fs::File::open(&path).unwrap()).unwrap();
+            for rg in reader.metadata().row_groups() {
+                let cc = rg
+                    .columns()
+                    .iter()
+                    .find(|c| c.column_path().string() == column)
+                    .expect("column chunk");
+                out.push((
+                    cc.encodings().collect(),
+                    cc.dictionary_page_offset().is_some(),
+                ));
+            }
+        }
+        assert!(!out.is_empty(), "no column chunks for {column} in {dir:?}");
+        out
+    }
+
+    #[tokio::test]
+    async fn test_checkpoints_use_delta_binary_packed_for_integers() -> Result<()> {
+        use datafusion::parquet::basic::Encoding;
+        let label = "delta_encoding";
+        let (ctx, mut ckptr, guard) = setup(label)?;
+        let df = dataframe!(
+            "id" => (0..2_000i64).collect::<Vec<_>>(),
+            "small" => (0..2_000i32).map(|i| i % 7).collect::<Vec<_>>(),
+            "x" => (0..2_000).map(|i| i as f64 / 3.0).collect::<Vec<_>>(),
+            "name" => (0..2_000).map(|i| format!("v{}", i % 5)).collect::<Vec<_>>(),
+        )?;
+
+        let plain = ckptr.push(&ctx, "plain", df.clone()).await?;
+        let sorted = ckptr
+            .push_pre_sorted(&ctx, "sorted", df.clone(), "id")
+            .await?;
+
+        for postfix in ["plain", "sorted"] {
+            let dir = ckpt_path(&guard.0, postfix);
+            for col in ["id", "small"] {
+                for (enc, dict) in column_encodings(&dir, col) {
+                    assert!(
+                        enc.contains(&Encoding::DELTA_BINARY_PACKED) && !dict,
+                        "{postfix}/{col}: {enc:?}, dictionary page: {dict}"
+                    );
+                }
+            }
+            for col in ["x", "name"] {
+                for (enc, _) in column_encodings(&dir, col) {
+                    assert!(
+                        !enc.contains(&Encoding::DELTA_BINARY_PACKED),
+                        "{postfix}/{col} must keep its default encoding: {enc:?}"
+                    );
+                }
+            }
+        }
+
+        // the data reads back unchanged
+        for back in [plain, sorted] {
+            assert_dataframes_equal(back.sort_by(vec![col("id")])?, df.clone()).await?;
+        }
         Ok(())
     }
 }

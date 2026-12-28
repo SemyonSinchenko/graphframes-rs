@@ -2,6 +2,11 @@ use crate::utils::{GraphFramesConfig, scoped_ctx};
 use crate::{EDGE_DST, EDGE_SRC, GraphFrame, VERTEX_ID};
 
 use crate::memory::{CheckpointConfig, ParquetCheckpointer};
+
+use super::edge_aggregate::{LoweredMessageAggregates, split_aggregates};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::Column;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::error::Result;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -328,6 +333,7 @@ impl PregelBuilder {
             current_vertices = current_vertices.with_column(activity_column, lit(true))?;
             update_columns.push(
                 self.voting_condition
+                    .clone()
                     .unwrap_or(lit(true))
                     .alias(self.activity_column.clone().unwrap()),
             );
@@ -377,104 +383,139 @@ impl PregelBuilder {
             .push_pre_sorted(ctx, "state-0", current_vertices, VERTEX_ID)
             .await?;
 
+        let edge_aggregate = if gf_config.edge_aggregate {
+            FusedMessagePlan::try_new(&self, &current_vertices, &edges_struct)?
+        } else {
+            None
+        };
+        log::info!(
+            "pregel message step: {}",
+            if edge_aggregate.is_some() {
+                "EdgeAggregateExec"
+            } else {
+                "join + aggregate"
+            }
+        );
+
         // Main Pregel loop
         while iteration < max_iterations {
             iteration += 1;
-            // Build the source side of the triplets.
-            //
-            // When destination state is not needed (`skip_dest_state`) we can push the
-            // participation filter *before* the join: only participating sources ever
-            // emit a message, so dropping inactive sources up front shrinks the join
-            // input. This is the GraphX-style truncation — inactive sources send nothing.
-            //
-            // When destination state IS needed we must not pre-filter sources, because
-            // a triplet stays relevant as long as *either* endpoint participates; that
-            // OR semantics cannot be expressed by filtering each side independently, so
-            // we defer to the post-join filter below.
-            let src_projection: Vec<Expr> = current_vertices
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| {
-                    col(field.name()).alias(format!("{}_{}", PREGEL_MSG_SRC, field.name()))
-                })
-                .collect();
-
-            let src_vertices = if !self.use_dest_sate {
-                let mut src_state = current_vertices.clone();
-                if let Some(participation_column) = &self.participation_column {
-                    src_state = src_state.filter(col(&participation_column.name))?;
+            // Fast path: fused merge-join-by-src + group-by-dst operator.
+            let fused = match &edge_aggregate {
+                Some(plan) => {
+                    plan.build(
+                        ctx,
+                        &current_vertices,
+                        &edges_struct,
+                        &self.participation_column,
+                    )
+                    .await?
                 }
-                src_state.select(src_projection.clone())?
-            } else {
-                current_vertices.clone().select(src_projection)?
+                None => None,
             };
 
-            let mut triplets = src_vertices.clone().join_on(
-                edges_struct.clone(),
-                JoinType::Inner,
-                vec![pregel_src(VERTEX_ID).eq(pregel_edge(EDGE_SRC))],
-            )?;
+            let aggregated_messages = if let Some(fused) = fused {
+                // No checkpoint: the operator accounts its memory and spills by itself,
+                // and its output is already co-partitioned and sorted with the state.
+                fused
+            } else {
+                // Build the source side of the triplets.
+                //
+                // When destination state is not needed (`skip_dest_state`) we can push the
+                // participation filter *before* the join: only participating sources ever
+                // emit a message, so dropping inactive sources up front shrinks the join
+                // input. This is the GraphX-style truncation — inactive sources send nothing.
+                //
+                // When destination state IS needed we must not pre-filter sources, because
+                // a triplet stays relevant as long as *either* endpoint participates; that
+                // OR semantics cannot be expressed by filtering each side independently, so
+                // we defer to the post-join filter below.
+                let src_projection: Vec<Expr> = current_vertices
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        col(field.name()).alias(format!("{}_{}", PREGEL_MSG_SRC, field.name()))
+                    })
+                    .collect();
 
-            if self.use_dest_sate {
-                let dst_vertices = current_vertices.clone().select(
-                    current_vertices.schema().fields().iter().map(|field| {
-                        col(field.name()).alias(format!("{}_{}", PREGEL_MSG_DST, field.name()))
-                    }),
-                )?;
-                triplets = triplets.join_on(
-                    dst_vertices,
+                let src_vertices = if !self.use_dest_sate {
+                    let mut src_state = current_vertices.clone();
+                    if let Some(participation_column) = &self.participation_column {
+                        src_state = src_state.filter(col(&participation_column.name))?;
+                    }
+                    src_state.select(src_projection.clone())?
+                } else {
+                    current_vertices.clone().select(src_projection)?
+                };
+
+                let mut triplets = src_vertices.clone().join_on(
+                    edges_struct.clone(),
                     JoinType::Inner,
-                    vec![pregel_dst(VERTEX_ID).eq(pregel_edge(EDGE_DST))],
+                    vec![pregel_src(VERTEX_ID).eq(pregel_edge(EDGE_SRC))],
                 )?;
-                // Drop triplets where *both* endpoints are inactive; keep a triplet as
-                // long as the source or the destination still participates.
-                if let Some(participation_column) = &self.participation_column {
-                    triplets = triplets.filter(
-                        pregel_src(&participation_column.name)
-                            .or(pregel_dst(&participation_column.name)),
+
+                if self.use_dest_sate {
+                    let dst_vertices = current_vertices.clone().select(
+                        current_vertices.schema().fields().iter().map(|field| {
+                            col(field.name()).alias(format!("{}_{}", PREGEL_MSG_DST, field.name()))
+                        }),
                     )?;
+                    triplets = triplets.join_on(
+                        dst_vertices,
+                        JoinType::Inner,
+                        vec![pregel_dst(VERTEX_ID).eq(pregel_edge(EDGE_DST))],
+                    )?;
+                    // Drop triplets where *both* endpoints are inactive; keep a triplet as
+                    // long as the source or the destination still participates.
+                    if let Some(participation_column) = &self.participation_column {
+                        triplets = triplets.filter(
+                            pregel_src(&participation_column.name)
+                                .or(pregel_dst(&participation_column.name)),
+                        )?;
+                    }
                 }
-            }
 
-            // Unfortunately, "unnest" does not allow passing to it an array of expression;
-            // It throws "NotImplementedError"
-            // "Unnest should be rewritten to LogicalPlan::Unnest before type coercion"
-            //
-            // Union should be considered as a workaround here.
-            let messages_df = messages
-                .iter()
-                .map(|(name, message)| {
-                    triplets.clone().select(vec![
-                        message.clone().field(VERTEX_ID).alias(VERTEX_ID),
-                        message
-                            .clone()
-                            .field(*name)
-                            .alias(format!("{}_{}", PREGEL_MSG, name)),
-                    ])
-                })
-                .reduce(|a, b| match (a, b) {
-                    (Ok(adf), Ok(bdf)) => adf.union_by_name(bdf),
-                    _ => Err(datafusion::error::DataFusionError::Plan(
-                        "Error in Pregel algorithm".to_string(),
-                    )),
-                })
-                .ok_or(datafusion::error::DataFusionError::Plan(
-                    "generated messages_df is None".to_string(),
-                ))??;
+                // Unfortunately, "unnest" does not allow passing to it an array of expression;
+                // It throws "NotImplementedError"
+                // "Unnest should be rewritten to LogicalPlan::Unnest before type coercion"
+                //
+                // Union should be considered as a workaround here.
+                let messages_df = messages
+                    .iter()
+                    .map(|(name, message)| {
+                        triplets.clone().select(vec![
+                            message.clone().field(VERTEX_ID).alias(VERTEX_ID),
+                            message
+                                .clone()
+                                .field(*name)
+                                .alias(format!("{}_{}", PREGEL_MSG, name)),
+                        ])
+                    })
+                    .reduce(|a, b| match (a, b) {
+                        (Ok(adf), Ok(bdf)) => adf.union_by_name(bdf),
+                        _ => Err(datafusion::error::DataFusionError::Plan(
+                            "Error in Pregel algorithm".to_string(),
+                        )),
+                    })
+                    .ok_or(datafusion::error::DataFusionError::Plan(
+                        "generated messages_df is None".to_string(),
+                    ))??;
 
-            // spill aggregated to disk to reduce memory peak
-            let aggregated_messages = state_checkpointer
-                .push(
-                    &ctx,
-                    &format!("aggregated-messages-{}", iteration),
-                    if !self.aggregate_exprs.clone().is_empty() {
-                        messages_df.aggregate(vec![col(VERTEX_ID)], self.aggregate_exprs.clone())?
-                    } else {
-                        messages_df
-                    },
-                )
-                .await?;
+                // spill aggregated to disk to reduce memory peak
+                state_checkpointer
+                    .push(
+                        &ctx,
+                        &format!("aggregated-messages-{}", iteration),
+                        if !self.aggregate_exprs.clone().is_empty() {
+                            messages_df
+                                .aggregate(vec![col(VERTEX_ID)], self.aggregate_exprs.clone())?
+                        } else {
+                            messages_df
+                        },
+                    )
+                    .await?
+            };
 
             let vertices_with_messages = current_vertices
                 .clone()
@@ -546,6 +587,102 @@ impl PregelBuilder {
     }
 }
 
+/// The parts of a Pregel run that [`EdgeAggregateExec`] can execute: a single
+/// `SrcToDst` message computed from source-vertex columns only, no destination state,
+/// `Int64` ids and aggregate expressions containing aggregate functions.
+///
+/// [`EdgeAggregateExec`]: super::edge_aggregate::EdgeAggregateExec
+struct FusedMessagePlan {
+    /// `__pregel_msg_<name>`
+    msg_column: String,
+    /// The message expression rewritten over the plain vertex columns.
+    msg_expr: Expr,
+    aggregates: LoweredMessageAggregates,
+}
+
+impl FusedMessagePlan {
+    fn try_new(
+        builder: &PregelBuilder,
+        vertices: &DataFrame,
+        edges: &DataFrame,
+    ) -> Result<Option<Self>> {
+        if builder.use_dest_sate || builder.messages.len() != 1 {
+            return Ok(None);
+        }
+        let message = &builder.messages[0];
+        if message.direction != MessageDirection::SrcToDst {
+            return Ok(None);
+        }
+        let is_int64 = |df: &DataFrame, name: &str| {
+            df.schema()
+                .field_with_unqualified_name(name)
+                .is_ok_and(|f| f.data_type() == &DataType::Int64)
+        };
+        if !is_int64(vertices, VERTEX_ID)
+            || !is_int64(edges, &format!("{PREGEL_MSG_EDGE}_{EDGE_SRC}"))
+            || !is_int64(edges, &format!("{PREGEL_MSG_EDGE}_{EDGE_DST}"))
+        {
+            return Ok(None);
+        }
+
+        // the message may only read source columns: rewrite them to plain vertex columns
+        let src_prefix = format!("{PREGEL_MSG_SRC}_");
+        let mut only_src = true;
+        let msg_expr = message
+            .expr
+            .clone()
+            .transform_up(|e| match e {
+                Expr::Column(c) => match c.name.strip_prefix(&src_prefix) {
+                    Some(name) if vertices.schema().has_column_with_unqualified_name(name) => {
+                        Ok(Transformed::yes(col(Column::new_unqualified(name))))
+                    }
+                    _ => {
+                        only_src = false;
+                        Ok(Transformed::no(Expr::Column(c)))
+                    }
+                },
+                other => Ok(Transformed::no(other)),
+            })?
+            .data;
+        if !only_src {
+            return Ok(None);
+        }
+        let Some(aggregates) = split_aggregates(&builder.aggregate_exprs)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            msg_column: format!("{}_{}", PREGEL_MSG, message.name),
+            msg_expr,
+            aggregates,
+        }))
+    }
+
+    /// Aggregated messages `[id, __pregel_msg_*...]` for the current state, or `None`
+    /// if an aggregate turns out not to be supported by the operator.
+    async fn build(
+        &self,
+        ctx: &SessionContext,
+        vertices: &DataFrame,
+        edges: &DataFrame,
+        participation: &Option<VertexColumn>,
+    ) -> Result<Option<DataFrame>> {
+        let mut src = vertices.clone().filter(col(VERTEX_ID).is_not_null())?;
+        // GraphX-style truncation: inactive sources send nothing
+        if let Some(p) = participation {
+            src = src.filter(col(&p.name))?;
+        }
+        let src = src.select(vec![
+            col(VERTEX_ID),
+            self.msg_expr.clone().alias(&self.msg_column),
+        ])?;
+        let edges = edges
+            .clone()
+            .select(vec![pregel_edge(EDGE_SRC), pregel_edge(EDGE_DST)])?
+            .filter(pregel_edge(EDGE_SRC).is_not_null())?;
+        self.aggregates.build(ctx, src, edges).await
+    }
+}
+
 impl GraphFrame {
     /// Create a new Pregel algorithm builder
     pub fn pregel(&self) -> PregelBuilder {
@@ -555,10 +692,12 @@ impl GraphFrame {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::collect_to_i64;
+    use crate::utils::{GraphFramesConfig, collect_to_i64};
+    use datafusion::arrow::array::{AsArray, RecordBatch};
+    use datafusion::arrow::compute::concat_batches;
+    use datafusion::arrow::datatypes::Float64Type;
 
     use super::*;
-    use datafusion::arrow::datatypes::DataType;
     use datafusion::functions_aggregate::min_max::max;
     use datafusion::functions_aggregate::sum::sum;
     use std::fs;
@@ -963,6 +1102,164 @@ mod tests {
         let values_vec = collect_to_i64(&values, 0).await?;
 
         assert!(values_vec.iter().all(|&x| x == 160));
+        Ok(())
+    }
+
+    /// A random graph with a few isolated vertices and duplicate edges.
+    fn random_graph(seed: u64, n: i64, m: usize) -> Result<GraphFrame> {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(seed);
+        let edges = (0..m)
+            .map(|_| vec![rng.random_range(0..n - 3), rng.random_range(0..n - 3)])
+            .collect();
+        create_graph((0..n).collect(), edges)
+    }
+
+    fn ctx_fused(fused: bool) -> SessionContext {
+        let gf = GraphFramesConfig {
+            edge_aggregate: fused,
+            ..Default::default()
+        };
+        SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(4)
+                .with_option_extension(gf),
+        )
+    }
+
+    /// Runs `build` with the fused operator on and off; returns both outputs sorted by id.
+    async fn run_both(
+        label: &str,
+        graph: &GraphFrame,
+        build: impl Fn(PregelBuilder) -> PregelBuilder,
+    ) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+        let mut out = Vec::new();
+        for fused in [true, false] {
+            let (_, checkpoint_dir, output_uri, _guard) = setup(&format!("{label}_{fused}"))?;
+            let ctx = ctx_fused(fused);
+            build(graph.pregel().set_checkpoint_dir(checkpoint_dir))
+                .run(&ctx, &output_uri, false)
+                .await?;
+            let df = ctx
+                .read_parquet(&output_uri, ParquetReadOptions::default())
+                .await?
+                .sort_by(vec![col(VERTEX_ID)])?;
+            let batches = df.collect().await?;
+            out.push(vec![concat_batches(&batches[0].schema(), &batches)?]);
+        }
+        Ok((out.remove(0), out.remove(0)))
+    }
+
+    /// Equal up to float summation order (the aggregation order differs between plans).
+    fn assert_close(a: &[RecordBatch], b: &[RecordBatch]) {
+        let (a, b) = (&a[0], &b[0]);
+        assert_eq!(a.schema(), b.schema());
+        assert_eq!(a.num_rows(), b.num_rows());
+        for c in 0..a.num_columns() {
+            match a.column(c).data_type() {
+                DataType::Float64 => {
+                    let (x, y) = (
+                        a.column(c).as_primitive::<Float64Type>(),
+                        b.column(c).as_primitive::<Float64Type>(),
+                    );
+                    for (x, y) in x.iter().zip(y.iter()) {
+                        let (x, y) = (x.unwrap(), y.unwrap());
+                        assert!((x - y).abs() <= 1e-12 * x.abs().max(1.0), "{x} vs {y}");
+                    }
+                }
+                _ => assert_eq!(a.column(c), b.column(c), "column {c}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fused_matches_generic_pagerank_like() -> Result<()> {
+        let graph = random_graph(7, 300, 3_000)?;
+        let degrees = graph.out_degrees(true).await?;
+        let graph = GraphFrame {
+            vertices: degrees,
+            edges: graph.edges.clone(),
+        };
+        let delta = lit(0.85) * coalesce(vec![pregel_default_msg(), lit(0.0)]);
+        let (fused, generic) = run_both("pr_like", &graph, |b| {
+            b.add_vertex_column("pr", lit(0.15), col("pr") + delta.clone())
+                .add_vertex_column("delta", lit(0.15), delta.clone())
+                .add_vertex_column("out_degree", col("out_degree"), col("out_degree"))
+                .add_message(
+                    pregel_src("delta") / pregel_src("out_degree"),
+                    MessageDirection::SrcToDst,
+                )
+                .add_aggregate_expr(sum(pregel_default_msg()))
+                .with_participation_column("p", lit(true), delta.clone().gt(lit(0.01)))
+                .skip_dest_state()
+                .max_iterations(6)
+        })
+        .await?;
+        assert_close(&fused, &generic);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fused_matches_generic_label_propagation_like() -> Result<()> {
+        use crate::expressions::most_common_expr;
+        use datafusion::functions_aggregate::array_agg::array_agg;
+        let graph = random_graph(11, 200, 1_500)?;
+        let (fused, generic) = run_both("lp_like", &graph, |b| {
+            b.add_vertex_column(
+                "label",
+                col(VERTEX_ID),
+                coalesce(vec![pregel_default_msg(), col("label")]),
+            )
+            .add_message(pregel_src("label"), MessageDirection::SrcToDst)
+            .add_aggregate_expr(most_common_expr(array_agg(pregel_default_msg())))
+            .skip_dest_state()
+            .max_iterations(4)
+        })
+        .await?;
+        assert_eq!(fused, generic);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_fused_eligibility() -> Result<()> {
+        let graph = create_graph(vec![1, 2, 3], vec![vec![1, 2], vec![2, 3]])?;
+        let vertices = graph.vertices.clone().with_column("value", lit(1i64))?;
+        let edges = graph.edges.clone().select(vec![
+            col(EDGE_SRC).alias(format!("{PREGEL_MSG_EDGE}_{EDGE_SRC}")),
+            col(EDGE_DST).alias(format!("{PREGEL_MSG_EDGE}_{EDGE_DST}")),
+        ])?;
+        let base = || {
+            graph
+                .pregel()
+                .add_vertex_column("value", lit(1i64), col("value"))
+                .add_aggregate_expr(sum(pregel_default_msg()))
+                .skip_dest_state()
+        };
+        let eligible = |b: PregelBuilder| FusedMessagePlan::try_new(&b, &vertices, &edges);
+
+        let ok = base().add_message(pregel_src("value") * lit(2), MessageDirection::SrcToDst);
+        assert!(eligible(ok)?.is_some());
+        let ok = base().add_message(lit(1), MessageDirection::SrcToDst);
+        assert!(eligible(ok)?.is_some(), "constant messages are source-only");
+
+        let b = base().add_message(pregel_src("value"), MessageDirection::DstToSrc);
+        assert!(eligible(b)?.is_none(), "direction");
+        let b = base().add_message(pregel_src("value"), MessageDirection::Bidirectional);
+        assert!(eligible(b)?.is_none(), "direction");
+        let b = base().add_message(pregel_edge(EDGE_DST), MessageDirection::SrcToDst);
+        assert!(eligible(b)?.is_none(), "edge columns");
+        let mut b = base().add_message(pregel_src("value"), MessageDirection::SrcToDst);
+        b.use_dest_sate = true;
+        assert!(eligible(b)?.is_none(), "destination state");
+        let b = graph
+            .pregel()
+            .add_message(pregel_src("value"), MessageDirection::SrcToDst)
+            .skip_dest_state();
+        assert!(eligible(b)?.is_none(), "no aggregate");
+        let b = base()
+            .add_message(lit(1), MessageDirection::SrcToDst)
+            .add_named_message("other", lit(1), MessageDirection::SrcToDst);
+        assert!(eligible(b)?.is_none(), "several messages");
         Ok(())
     }
 }

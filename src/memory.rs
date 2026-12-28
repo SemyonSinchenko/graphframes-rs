@@ -1,3 +1,4 @@
+mod encoding;
 mod hash_partitioned;
 mod parquet_checkpointer;
 

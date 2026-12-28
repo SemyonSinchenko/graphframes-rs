@@ -6,6 +6,9 @@ extensions_options! {
     pub struct GraphFramesConfig {
         pub prefer_smj: bool, default = true
         pub checkpoint_dir: String, default = "_gf_checkpoints".to_owned()
+        /// Run eligible Pregel message steps with the fused `EdgeAggregateExec`
+        /// (merge join by src + group by dst) instead of join + repartitioned aggregate.
+        pub edge_aggregate: bool, default = true
     }
 }
 
