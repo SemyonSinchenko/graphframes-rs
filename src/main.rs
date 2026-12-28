@@ -190,10 +190,14 @@ enum Command {
         seed: u64,
     },
 
-    /// Maximal independent set (Ghaffari's algorithm).
+    /// Maximal independent set (Luby's random-priority algorithm).
     Mis {
         #[command(flatten)]
         common: CommonArgs,
+
+        /// Random seed for the per-round vertex priorities.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
 
     /// k-core (coreness) decomposition.
@@ -773,10 +777,11 @@ async fn main() -> Result<()> {
                 .run(&ctx, &common.output, false)
                 .await?;
         }
-        Command::Mis { common } => {
+        Command::Mis { common, seed } => {
             let (ctx, g, ckpt) = setup(&common).await?;
             let _ = g
                 .maximal_independent_set()
+                .set_seed(seed)
                 .set_checkpoint_dir(ckpt)
                 .run(&ctx, &common.output)
                 .await?;
